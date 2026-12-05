@@ -1,4 +1,11 @@
 * Version 2.2.2 (unreleased)
+ ** Add LargeBlobs.compare_and_set() for atomic compare-and-update of a
+    credential's large blob, with per-device serialization of all Large Blobs
+    operations in a process.
+ ** Fido2Client.get_assertion() now supports the largeBlob.compareAndSet
+    extension input (unpadded base64url expected/value or null); the result is
+    reported as clientExtensionResults.largeBlob.written and the selection
+    resolves each index at most once.
  ** Attestation: Use cryptography's certificate issuer verification when available,
     supporting additional signature algorithms while retaining the legacy fallback.
  ** MDS: Allow omitted userVerificationDetails and attachmentHint fields, as

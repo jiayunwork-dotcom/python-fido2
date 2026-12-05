@@ -31,7 +31,7 @@ import abc
 import logging
 from dataclasses import replace
 from enum import IntEnum, unique
-from threading import Event, Timer
+from threading import Event, Lock, Timer
 from typing import Any, Callable, Mapping, Sequence, overload
 from urllib.parse import urlparse
 
@@ -522,6 +522,15 @@ class _Ctap2ClientAssertionSelection(AssertionSelection):
         super().__init__(client_data, assertions)
         self._extensions = extensions
         self._pin_token = pin_token
+        # A selection may only ever resolve a single assertion index. The
+        # first get_response() call (including its extension side effects,
+        # such as a largeBlob compare-and-set) runs once; concurrent and
+        # repeated calls for the same index share its result or exception.
+        self._lock = Lock()
+        self._completed = Event()
+        self._selected_index: int | None = None
+        self._response: AuthenticationResponse | None = None
+        self._error: BaseException | None = None
 
     def _get_extension_results(self, assertion):
         # Process extension outputs
@@ -534,6 +543,44 @@ class _Ctap2ClientAssertionSelection(AssertionSelection):
         except ValueError as e:
             raise ClientError.ERR.CONFIGURATION_UNSUPPORTED(e)
         return extension_outputs
+
+    def get_response(self, index: int) -> AuthenticationResponse:
+        with self._lock:
+            if self._selected_index is None:
+                self._selected_index = index
+                leader = True
+            elif self._selected_index != index:
+                raise ValueError(
+                    f"This selection has already selected index "
+                    f"{self._selected_index}; index {index} cannot be selected"
+                )
+            else:
+                leader = False
+
+            if self._completed.is_set():
+                if self._error is not None:
+                    raise self._error
+                assert self._response is not None  # noqa: S101
+                return self._response
+
+        if leader:
+            try:
+                response = super().get_response(index)
+            except BaseException as e:
+                with self._lock:
+                    self._error = e
+                    self._completed.set()
+                raise
+            with self._lock:
+                self._response = response
+                self._completed.set()
+            return response
+
+        self._completed.wait()
+        if self._error is not None:
+            raise self._error
+        assert self._response is not None  # noqa: S101
+        return self._response
 
 
 @overload

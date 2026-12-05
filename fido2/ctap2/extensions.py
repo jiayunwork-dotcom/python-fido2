@@ -28,6 +28,8 @@
 from __future__ import annotations
 
 import abc
+import base64
+import binascii
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, unique
@@ -392,6 +394,64 @@ class AuthenticatorExtensionsLargeBlobOutputs(_JsonDataObject):
     written: bool | None = None
 
 
+_B64URL_ALPHABET = set(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+)
+
+
+def _decode_compare_and_set_value(value: Any, field: str) -> bytes | None:
+    """Decode one compareAndSet field: null or strict unpadded base64url.
+
+    An empty string decodes to empty bytes (which is valid stored data).
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            f"largeBlob.compareAndSet.{field} must be an unpadded base64url "
+            "string or null"
+        )
+    if value == "":
+        # Unpadded base64url encoding of empty bytes.
+        return b""
+    if "=" in value or any(char not in _B64URL_ALPHABET for char in value):
+        raise ValueError(f"largeBlob.compareAndSet.{field} is not unpadded base64url")
+    if len(value) % 4 == 1:
+        raise ValueError(
+            f"largeBlob.compareAndSet.{field} is not valid base64url length"
+        )
+    try:
+        padded = value.encode("ascii") + b"=" * (-len(value) % 4)
+        return base64.b64decode(padded, altchars=b"-_", validate=True)
+    except (binascii.Error, ValueError) as e:
+        raise ValueError(
+            f"largeBlob.compareAndSet.{field} is not valid base64url"
+        ) from e
+
+
+def _parse_compare_and_set(
+    large_blob_inputs: Mapping[str, Any],
+) -> tuple[bytes | None, bytes | None] | None:
+    """Parse and validate the largeBlob.compareAndSet client input.
+
+    Returns the ``(expected, value)`` byte pair, or ``None`` if the option
+    is absent. Raises ValueError for any malformed input.
+    """
+    if "compareAndSet" not in large_blob_inputs:
+        return None
+
+    compare_and_set = large_blob_inputs["compareAndSet"]
+    if not isinstance(compare_and_set, Mapping):
+        raise ValueError("largeBlob.compareAndSet must be an object")
+
+    if "expected" not in compare_and_set or "value" not in compare_and_set:
+        raise ValueError("largeBlob.compareAndSet requires both 'expected' and 'value'")
+
+    expected = _decode_compare_and_set_value(compare_and_set["expected"], "expected")
+    value = _decode_compare_and_set_value(compare_and_set["value"], "value")
+    return expected, value
+
+
 class LargeBlobExtension(Ctap2Extension):
     """
     Implements the Large Blob storage (largeBlob) WebAuthn extension.
@@ -431,46 +491,88 @@ class LargeBlobExtension(Ctap2Extension):
             return Processor()
 
     def get_assertion(self, ctap, options, pin_protocol):
+        from ..client import ClientError
+
         inputs = options.extensions or {}
-        data = AuthenticatorExtensionsLargeBlobInputs.from_dict(
-            cast(Mapping | None, inputs.get("largeBlob"))
-        )
-        if data:
-            if data.support or (data.read and data.write):
-                raise ValueError("Invalid set of parameters")
+        large_blob_inputs = inputs.get("largeBlob")
+        if large_blob_inputs is None:
+            return None
+        if not isinstance(large_blob_inputs, Mapping):
+            raise ClientError.ERR.BAD_REQUEST("largeBlob must be an object")
+
+        try:
+            compare_and_set = _parse_compare_and_set(large_blob_inputs)
+        except ValueError as e:
+            # Invalid client-supplied parameters are a bad request, not an
+            # authenticator/configuration error.
+            raise ClientError.ERR.BAD_REQUEST(str(e)) from e
+
+        if compare_and_set is not None:
+            expected, value = compare_and_set
+            if any(key in large_blob_inputs for key in ("support", "read", "write")):
+                raise ClientError.ERR.BAD_REQUEST(
+                    "largeBlob.compareAndSet cannot be combined with "
+                    "support, read or write"
+                )
             if not self.is_supported(ctap):
                 raise ValueError("Authenticator does not support large blob storage")
 
-            class Processor(AuthenticationExtensionProcessor):
+            class CompareAndSetProcessor(AuthenticationExtensionProcessor):
                 def prepare_outputs(self, response, pin_token):
-                    assert data is not None  # noqa: S101 needed for mypy
                     blob_key = response.large_blob_key
-                    if blob_key:
-                        if data.read:
-                            large_blobs = LargeBlobs(ctap)
-                            blob = large_blobs.get_blob(blob_key)
-                            return {
-                                "largeBlob": AuthenticatorExtensionsLargeBlobOutputs(
-                                    blob=blob
-                                )
-                            }
-                        elif data.write:
-                            large_blobs = LargeBlobs(ctap, pin_protocol, pin_token)
-                            large_blobs.put_blob(blob_key, data.write)
-                            return {
-                                "largeBlob": AuthenticatorExtensionsLargeBlobOutputs(
-                                    written=True
-                                )
-                            }
+                    if not blob_key:
+                        raise ValueError("Credential did not return a largeBlobKey")
+                    large_blobs = LargeBlobs(ctap, pin_protocol, pin_token)
+                    written = large_blobs.compare_and_set(blob_key, expected, value)
+                    return {
+                        "largeBlob": AuthenticatorExtensionsLargeBlobOutputs(
+                            written=written
+                        )
+                    }
 
-            return Processor(
-                (
-                    ClientPin.PERMISSION.LARGE_BLOB_WRITE
-                    if data.write
-                    else ClientPin.PERMISSION(0)
-                ),
+            return CompareAndSetProcessor(
+                ClientPin.PERMISSION.LARGE_BLOB_WRITE,
                 inputs={LargeBlobExtension.NAME: True},
             )
+
+        data = AuthenticatorExtensionsLargeBlobInputs.from_dict(large_blob_inputs)
+        if not data:
+            return None
+        if data.support or (data.read and data.write):
+            raise ValueError("Invalid set of parameters")
+        if not self.is_supported(ctap):
+            raise ValueError("Authenticator does not support large blob storage")
+
+        class Processor(AuthenticationExtensionProcessor):
+            def prepare_outputs(self, response, pin_token):
+                assert data is not None  # noqa: S101 needed for mypy
+                blob_key = response.large_blob_key
+                if blob_key:
+                    if data.read:
+                        large_blobs = LargeBlobs(ctap)
+                        blob = large_blobs.get_blob(blob_key)
+                        return {
+                            "largeBlob": AuthenticatorExtensionsLargeBlobOutputs(
+                                blob=blob
+                            )
+                        }
+                    elif data.write:
+                        large_blobs = LargeBlobs(ctap, pin_protocol, pin_token)
+                        large_blobs.put_blob(blob_key, data.write)
+                        return {
+                            "largeBlob": AuthenticatorExtensionsLargeBlobOutputs(
+                                written=True
+                            )
+                        }
+
+        return Processor(
+            (
+                ClientPin.PERMISSION.LARGE_BLOB_WRITE
+                if data.write
+                else ClientPin.PERMISSION(0)
+            ),
+            inputs={LargeBlobExtension.NAME: True},
+        )
 
 
 class CredBlobExtension(Ctap2Extension):
